@@ -10,7 +10,7 @@ set -eE
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
 
 TRUE=0
 FALSE=1
@@ -1220,8 +1220,13 @@ unix2dos() {
 insert_into_file() {
     local file=$1
     local location=$2
-    local regex_to_find=$3
-    shift 3
+    if [ "$location" = head ]; then
+        # shift 3 会报错
+        shift 2
+    else
+        local regex_to_find=$3
+        shift 3
+    fi
 
     if ! [ -f "$file" ]; then
         error_and_exit "File not found: $file"
@@ -1233,9 +1238,12 @@ insert_into_file() {
     fi
 
     if [ "$location" = head ]; then
+        local bak
         bak=$(mktemp)
-        cp $file $bak
-        cat - $bak >$file
+        if ! { cp "$file" "$bak" && cat - "$bak" >"$file"; }; then
+            error_and_exit "Failed to insert into file: $file"
+        fi
+        rm -f "$bak"
     else
         line_num=$(grep "$@" -n "$regex_to_find" "$file" | cut -d: -f1)
 
@@ -1505,6 +1513,10 @@ create_nixos_network_config() {
 networking = {
   usePredictableInterfaceNames = false;
 EOF
+
+    if [ -n "$hostname" ]; then
+        echo "  hostName = \"$hostname\";" >>$conf_file
+    fi
 
     for ethx in $(get_eths); do
         # ipv4 使用 DHCP 时显式开启 useDHCP
@@ -1788,11 +1800,25 @@ install_alpine() {
     chroot /os sed -i '/^slaac private/s/^/#/' /etc/dhcpcd.conf
     chroot /os sed -i '/^#slaac hwaddr/s/^#//' /etc/dhcpcd.conf
 
+    # 用户指定的主机名/DNS
+    apply_user_hostname /os
+    if [ -n "$user_dns" ]; then
+        apply_user_dns_for_dhcp_client /os
+        # busybox udhcpc 开机续租时会重写 resolv.conf，用 RESOLV_CONF="no" 禁止
+        mkdir -p /os/etc/udhcpc
+        grep -qx 'RESOLV_CONF="no"' /os/etc/udhcpc/udhcpc.conf 2>/dev/null ||
+            echo 'RESOLV_CONF="no"' >>/os/etc/udhcpc/udhcpc.conf
+        # 预置 resolv.conf，先删再写，避免它是软链接时写到安装环境
+        rm -f /os/etc/resolv.conf
+        for s in $user_dns; do
+            echo "nameserver $s" >>/os/etc/resolv.conf
+        done
+    fi
+
     # 安装其他部件
     chroot /os setup-keymap us us
     chroot /os setup-timezone -i Etc/UTC
-    # 3.21 默认是 chrony
-    # 3.22 默认是 busybox ntp
+    # 默认是 busybox ntp
     printf '\n' | chroot /os setup-ntp || true
 
     # 设置公钥
@@ -1973,9 +1999,9 @@ install_nixos() {
         fi
 
         # 备用方案
-        # 1. 从 https://mirror.nju.edu.cn/nix-channels/nixos-26.05/nixexprs.tar.xz 获取
-        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.05/pkgs/tools/package-management/nix/default.nix
-        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.05/nixos/modules/installer/tools/nix-fallback-paths.nix
+        # 1. 从 https://mirror.nju.edu.cn/nix-channels/nixos-26.11/nixexprs.tar.xz 获取
+        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.11/pkgs/tools/package-management/nix/default.nix
+        #    https://github.com/NixOS/nixpkgs/blob/nixos-26.11/nixos/modules/installer/tools/nix-fallback-paths.nix
         # 2. 安装最新版 nix，添加 nixos channel 后获取
         #    nix eval -f '<nixpkgs>' --raw 'nixVersions.stable.version' --extra-experimental-features nix-command
 
@@ -2135,7 +2161,7 @@ EOF
                 chmod 600 /os/etc/nixos/frpc.*
                 ext=$(basename /configs/frpc.* | awk -F. '{print $NF}')
                 # 默认已经开了 DynamicUser = true;
-                # https://github.com/NixOS/nixpkgs/blob/nixos-26.05/nixos/modules/services/networking/frp.nix
+                # https://github.com/NixOS/nixpkgs/blob/nixos-26.11/nixos/modules/services/networking/frp.nix
                 cat <<EOF
 services.frp = {
   enable = true;
@@ -2148,6 +2174,11 @@ systemd.services.frp.serviceConfig = {
 EOF
             fi
         )
+    fi
+
+    # hostname
+    if [ -n "$hostname" ]; then
+        nix_hostname="networking.hostName = \"$hostname\";"
     fi
 
     if is_tencent_cloud; then
@@ -2168,9 +2199,10 @@ EOF
     # TODO: 准确匹配网卡，添加 udev 或者直接配置 networkd 匹配 mac
     create_nixos_network_config /tmp/nixos_network_config.nix
 
-    del_empty_lines <<EOF | add_space 2 | add_newline both |
+    del_empty_lines <<EOF | add_space 2 | add_newline both | insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 ############### Add by reinstall.sh ###############
 $nix_bootloader
+$nix_hostname
 $nix_swap
 $nix_substituters
 boot.kernelParams = [ $(get_ttys console= | quote_word) ];
@@ -2181,7 +2213,6 @@ $nix_udev_rules
 $(cat /tmp/nixos_network_config.nix)
 ###################################################
 EOF
-        insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 
     # 修改 hardware-configuration.nix
     # 在 vultr efi 机器上，nixos-generate-config 不会添加 virtio_pci
@@ -2355,8 +2386,53 @@ get_fs_of_mount_point() {
     mount | awk -v mp="$1" '$3==mp {print $5}' | grep .
 }
 
+# 用户 --hostname：写入最终系统的 /etc/hostname 和 /etc/hosts
+apply_user_hostname() {
+    local os_dir=$1
+    [ -n "$hostname" ] || return 0
+    echo "$hostname" >"$os_dir/etc/hostname"
+    if [ -f "$os_dir/etc/hosts" ]; then
+        if grep -q '^127\.0\.1\.1' "$os_dir/etc/hosts"; then
+            sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $hostname/" "$os_dir/etc/hosts"
+        else
+            echo "127.0.1.1 $hostname" >>"$os_dir/etc/hosts"
+        fi
+    fi
+}
+
+# 用户 --dns：让 ifupdown 系的 DHCP 客户端固定使用用户 DNS
+# 否则开机时 dhcpcd/dhclient 会用 DHCP 下发的 DNS 覆盖 resolv.conf
+apply_user_dns_for_dhcp_client() {
+    local os_dir=$1
+    [ -n "$user_dns" ] || return 0
+    # debian 13+ / kali / alpine 用 dhcpcd，全局静态 DNS 须在 interface 块之前
+    if [ -f "$os_dir/etc/dhcpcd.conf" ]; then
+        if grep -q '^static domain_name_servers=' "$os_dir/etc/dhcpcd.conf"; then
+            # 镜像自带静态 DNS 时，以用户指定的值为准
+            sed -i "s/^static domain_name_servers=.*/static domain_name_servers=$user_dns/" "$os_dir/etc/dhcpcd.conf"
+        else
+            { echo "static domain_name_servers=$user_dns"; cat "$os_dir/etc/dhcpcd.conf"; } >"$os_dir/etc/dhcpcd.conf.new" &&
+                mv "$os_dir/etc/dhcpcd.conf.new" "$os_dir/etc/dhcpcd.conf"
+        fi
+    fi
+    # debian ≤12 用 isc-dhcp-client
+    if [ -f "$os_dir/etc/dhcp/dhclient.conf" ]; then
+        local dns_comma
+        dns_comma=$(echo $user_dns | tr ' ' ',')
+        if grep -q '^supersede domain-name-servers' "$os_dir/etc/dhcp/dhclient.conf"; then
+            # 镜像自带 supersede 时，以用户指定的值为准
+            sed -i "s/^supersede domain-name-servers .*/supersede domain-name-servers $dns_comma;/" "$os_dir/etc/dhcp/dhclient.conf"
+        else
+            { echo "supersede domain-name-servers $dns_comma;"; cat "$os_dir/etc/dhcp/dhclient.conf"; } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
+                mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
+        fi
+    fi
+}
+
 basic_init() {
     local os_dir=$1
+
+    apply_user_hostname "$os_dir"
 
     # 此时不能用
     # chroot $os_dir timedatectl set-timezone Etc/UTC
@@ -2414,6 +2490,40 @@ basic_init() {
 
     # frpc
     add_frpc_systemd_service_if_need $os_dir
+}
+
+download_and_extract_pacman_pkg() {
+    local mirror=$1
+    local repo=$2
+    local pkg=$3
+    local file_to_extract=$4
+    local dest_dir=$5
+    mkdir -p "$dest_dir"
+
+    local tmp_dir http_dir
+    tmp_dir=$(mktemp -d -p "$dest_dir")
+    http_dir=$(echo "$mirror" | sed -e "s/\$repo/$repo/" -e "s/\$arch/$(uname -m)/")
+
+    download "$http_dir/$repo.db" "$tmp_dir/$repo.db"
+
+    # archlinux 是 tar.zst
+    # archlinuxarm 是 tar.xz
+    # archlinuxcn 是 tar.zst
+    apk add tar file xz zstd
+
+    # 找到包名
+    pkg_tar_xx=$(tar -xf "$tmp_dir/$repo.db" -O --wildcards "$pkg-*/desc" |
+        grep "^$pkg-.*-any\.pkg\.tar\..*" | sort -Vr | head -1)
+
+    # 下载并解压
+    download "$http_dir/$pkg_tar_xx" "$tmp_dir/$pkg_tar_xx"
+    tar -xf "$tmp_dir/$pkg_tar_xx" \
+        -C "$dest_dir" \
+        "$file_to_extract"
+
+    # 清理
+    rm -rf "$tmp_dir"
+    apk del tar file xz zstd
 }
 
 install_arch_gentoo_aosc() {
@@ -2481,37 +2591,16 @@ EOF
         esac
         echo "Server = $mirror/$repo_pattem" >$alpine_rootfs/etc/pacman.d/mirrorlist
 
-        # 下载 core.db
-        core_dir=$(echo "$repo_pattem" | sed -e "s/\$repo/core/" -e "s/\$arch/$(uname -m)/")
-        download $mirror/$core_dir/core.db $alpine_rootfs/tmp/core.db
-
-        # 下载 archlinux-keyring archlinuxarm-keyring 包
-        # arch x86 是 tar.zst
-        # arch arm 是 tar.xz
-        xz_or_zstd=$([ "$(uname -m)" = aarch64 ] && echo xz || echo zstd)
-        apk add tar file $xz_or_zstd
-
-        keyrings=archlinux-keyring
-        if [ "$(uname -m)" = aarch64 ]; then
-            keyrings="$keyrings archlinuxarm-keyring"
-        fi
+        # 下载 keyring
+        case "$(uname -m)" in
+        x86_64) keyrings="archlinux-keyring" ;;
+        aarch64) keyrings="archlinux-keyring archlinuxarm-keyring" ;;
+        esac
 
         for keyring in $keyrings; do
-            # 找到包名
-            keyring_pkg_tar_xx=$(tar -xf $alpine_rootfs/tmp/core.db -O --wildcards "$keyring-*/desc" |
-                grep "^$keyring-.*-any\.pkg\.tar\..*" | sort -Vr | head -1)
-
-            # 下载并解压
-            download $mirror/$core_dir/$keyring_pkg_tar_xx $alpine_rootfs/tmp/$keyring_pkg_tar_xx
-            tar -xf $alpine_rootfs/tmp/$keyring_pkg_tar_xx \
-                -C $alpine_rootfs \
-                usr/share/pacman/keyrings/
-            rm -f $alpine_rootfs/tmp/$keyring_pkg_tar_xx
+            download_and_extract_pacman_pkg "$mirror/$repo_pattem" core "$keyring" \
+                usr/share/pacman/keyrings/ "$alpine_rootfs"
         done
-
-        # 清理
-        rm -f $alpine_rootfs/tmp/core.db
-        apk del tar file $xz_or_zstd
 
         # 初始化 pacman keyring
         chroot $alpine_rootfs pacman-key --init
@@ -3246,7 +3335,9 @@ create_part() {
         [ -n "$dev_grub" ] && fill_zero "$dev_grub"   # bios_grub
         [ -n "$dev_empty" ] && fill_zero "$dev_empty" # 官方安装有这个分区
         mkfs.ext4 -F $ext4_opts "$dev_os"             # os + installer
-    elif is_use_cloud_image; then
+    # 云镜像或者 dd qcow2
+    elif is_use_cloud_image ||
+        { [ "$distro" = dd ] && [ "$img_type" = qemu ]; }; then
         installer_part_size="$(get_cloud_image_part_size)"
         # 这几个系统不使用dd，而是复制文件
         if [ "$distro" = centos ] || [ "$distro" = almalinux ] || [ "$distro" = rocky ] ||
@@ -3286,8 +3377,9 @@ create_part() {
             :                                           # os 用目标系统的格式化工具
             mkfs.ext4 -F "$dev_installer"               # installer
         else
-            # 使用 dd qcow2
-            # fedora debian opensuse arch gentoo
+            # 以下都用 dd qcow2
+            # 1. 云镜像安装 fedora debian opensuse arch gentoo
+            # 2. dd 模式安装 qcow2 镜像
             parted /dev/$xda -s -- \
                 mklabel gpt \
                 mkpart '" "' ext4 1MiB -$installer_part_size \
@@ -4056,6 +4148,14 @@ create_network_manager_config() {
     cp /out/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection \
         $os_dir/etc/NetworkManager/system-connections/
 
+    # 用户指定 DNS：不再合并 DHCP 下发的 DNS
+    # 两个协议族都要关闭，否则双栈时 NM 会合并自动 IPv6 DNS
+    if [ -n "$user_dns" ]; then
+        for file in "$os_dir"/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection; do
+            sed -i -e '/^\[ipv4\]$/a ignore-auto-dns=true' -e '/^\[ipv6\]$/a ignore-auto-dns=true' "$file"
+        done
+    fi
+
     # 清理
     rm -rf /out
     apk del cloud-init
@@ -4176,10 +4276,18 @@ EOF
         else
             # non-ELTS
             if is_in_china; then
-                # 不处理 security 源 security.debian.org/debian-security 和 /etc/apt/mirrors/debian-security.list
                 for file in $os_dir/etc/apt/mirrors/debian.list $os_dir/etc/apt/sources.list; do
                     if [ -f "$file" ]; then
                         sed -i "s|deb\.debian\.org/debian|$deb_mirror|" "$file"
+                    fi
+                done
+                # security 源也跟随用户指定的镜像
+                for file in $os_dir/etc/apt/mirrors/debian-security.list \
+                    $os_dir/etc/apt/sources.list $os_dir/etc/apt/sources.list.d/debian.sources; do
+                    if [ -f "$file" ]; then
+                        # 旧地址 security.debian.org 和 debian 12 云镜像用的 deb.debian.org 都要换
+                        sed -i -e "s|security\.debian\.org/debian-security|$cn_mirror/debian-security|" \
+                            -e "s|deb\.debian\.org/debian-security|$cn_mirror/debian-security|" "$file"
                     fi
                 done
             fi
@@ -4295,6 +4403,7 @@ EOF
         # 静态时 networking 服务不会根据 /etc/network/interfaces 更新 resolv.conf
         # 动态时使用了 isc-dhcp-client 支持自动更新 resolv.conf
         # 另外 debian iso 不会安装 rdnssd
+        apply_user_dns_for_dhcp_client $os_dir
         keep_now_resolv_conf $os_dir
     fi
 
@@ -5755,6 +5864,11 @@ EOF
                 if grep -q '^DHCPV6C=yes' "$file"; then
                     sed -i '/^IPV6_AUTOCONF=no/d' "$file"
                 fi
+                # 用户指定 DNS：有 DNS 行时关闭 PEERDNS，避免被 DHCP 下发的 DNS 覆盖
+                if [ -n "$user_dns" ] && grep -q '^DNS[0-9]*=' "$file"; then
+                    sed -i '/^PEERDNS=/d' "$file"
+                    sed -i '1i PEERDNS=no' "$file"
+                fi
                 cat -n "$file"
             done
         else
@@ -5790,8 +5904,9 @@ EOF
                 if [ -f $file ]; then
                     # cn.archive.ubuntu.com 不在国内还严重丢包
                     # https://www.itdog.cn/ping/cn.archive.ubuntu.com
-                    sed -i 's/archive.ubuntu.com/mirror.nju.edu.cn/' $file # x64
-                    sed -i 's/ports.ubuntu.com/mirror.nju.edu.cn/' $file   # arm
+                    sed -i "s/archive\.ubuntu\.com/$cn_mirror/" $file # x64
+                    sed -i "s/ports\.ubuntu\.com/$cn_mirror/" $file   # arm
+                    sed -i "s/security\.ubuntu\.com/$cn_mirror/" $file
                 fi
             done
         fi
@@ -5876,6 +5991,51 @@ EOF
 
             # 清理
             rm -rf $os_dir/net.cfg
+        fi
+
+        # 用户指定 DNS：直接改 50-cloud-init.yaml 的接口段
+        # 开机 fix-eth-name 只改网卡名，不会丢这段配置
+        # 不能单独写 99 文件：网卡从 eth0 改名后，两个 unit 同时匹配，主配置字典序更靠前会覆盖它
+        if [ -n "$user_dns" ]; then
+            netplan_file=$os_dir/etc/netplan/50-cloud-init.yaml
+            if [ -f "$netplan_file" ]; then
+                # 第一遍检查已有 key，避免重复；第二遍按需插入 overrides 和 nameservers
+                # 双栈接口的两个 overrides 必须写同样的 key，因此不看用户 DNS 的地址族
+                awk -v ns="$user_dns" '
+                FNR == NR {
+                    if ($0 ~ /^[[:space:]]*nameservers:[[:space:]]*$/) has_ns = 1
+                    if ($0 ~ /^[[:space:]]*dhcp4-overrides:[[:space:]]*$/) has_ov4 = 1
+                    if ($0 ~ /^[[:space:]]*dhcp6-overrides:[[:space:]]*$/) has_ov6 = 1
+                    next
+                }
+                {
+                    print
+                    match($0, /^[[:space:]]*/)
+                    ind = substr($0, 1, RLENGTH)
+                    if (!has_ov4 &&
+                        $0 ~ /^[[:space:]]*dhcp4:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp4-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (!has_ov6 &&
+                        $0 ~ /^[[:space:]]*dhcp6:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp6-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (!has_ns && !ns_added &&
+                        $0 ~ /^[[:space:]]*dhcp[46]:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "nameservers:"
+                        print ind "    addresses:"
+                        n = split(ns, arr, " ")
+                        for (i = 1; i <= n; i++) print ind "        - " arr[i]
+                        ns_added = 1
+                    }
+                }
+                ' "$netplan_file" "$netplan_file" >"$netplan_file.tmp" &&
+                    # 用 cat 覆写而不是 mv，保留原文件权限，避免 netplan 权限告警
+                    cat "$netplan_file.tmp" >"$netplan_file" &&
+                    rm -f "$netplan_file.tmp"
+            fi
         fi
 
         # 自带的 60-cloudimg-settings.conf 禁止了 PasswordAuthentication
@@ -7824,14 +7984,30 @@ EOF
 
         # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/CHECKSUM
         # 路径是文件，也会弹出 anubis 验证
-        if [ "$dir" = stable-virtio ]; then
-            if ! dir=$(get_latest_virtio_dir "$baseurl"); then
+
+        local download_site=fedorapeople
+
+        if [ "$dir" = stable-virtio ] && ! dir=$(get_latest_virtio_dir "$baseurl"); then
+            if false; then
+                # centos/rocky 的 virtio-win 是红帽版 ，缺少 arm64 和 qxldod 驱动
                 if [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; then
                     add_driver_virtio_from_rpm "$@"
                     return
                 else
                     error_and_exit "Failed to get latest virtio-win version."
                 fi
+            else
+                # archlinuxcn 的 virtio-win 是社区版
+                if is_in_china; then
+                    archlinuxcn_mirror=https://mirrors.nju.edu.cn/archlinuxcn
+                else
+                    archlinuxcn_mirror=https://repo.archlinuxcn.org
+                fi
+                download_and_extract_pacman_pkg "$archlinuxcn_mirror/$(uname -m)" archlinuxcn virtio-win \
+                    var/lib/libvirt/images/virtio-win.iso "$drv"
+                mv "$drv/var/lib/libvirt/images/virtio-win.iso" "$drv/virtio-win.iso"
+                rm -rf "${drv:?}/var"
+                download_site=archlinuxcn
             fi
         fi
 
@@ -7843,15 +8019,19 @@ EOF
         fi
 
         # vista|w7|2k8|2k8R2|arm64 要从 iso 获取驱动
-        if [ "$nt_ver" = 6.0 ] || [ "$nt_ver" = 6.1 ] || [ "$arch_wim" = arm64 ]; then
+        # archlinuxcn 的 virtio-win 只有 iso
+        if [ "$nt_ver" = 6.0 ] || [ "$nt_ver" = 6.1 ] || [ "$arch_wim" = arm64 ] ||
+            [ "$download_site" = archlinuxcn ]; then
             virtio_source=iso
         else
             virtio_source=msi
         fi
 
         if [ "$virtio_source" = iso ]; then
-            download_from_fedorapeople $baseurl/$dir/virtio-win.iso $drv/virtio.iso $can_use_cn_mirror
-            mount -o ro $drv/virtio.iso $drv/virtio
+            if [ "$download_site" = fedorapeople ]; then
+                download_from_fedorapeople $baseurl/$dir/virtio-win.iso $drv/virtio-win.iso $can_use_cn_mirror
+            fi
+            mount -o ro $drv/virtio-win.iso $drv/virtio
 
             # vista 如果安装气动驱动，会报错 windows could not configure one or more system components
             # 2008 安装的气球驱动不能用，需要到硬件管理器重新安装设备才能用，无需更新驱动
@@ -7860,6 +8040,7 @@ EOF
             else
                 cp_drivers $drv/virtio -ipath "*/$virtio_sys/$arch/*" "$@"
             fi
+            umount $drv/virtio
         else
             apk add 7zip file
             download_from_fedorapeople $baseurl/$dir/virtio-win-gt-$arch_xdd.msi $drv/virtio.msi $can_use_cn_mirror
@@ -8706,11 +8887,14 @@ get_ubuntu_kernel_flavor() {
     *)
         # 只有 x86_64 有 vmware 内核
         # 22.04 在 proposed 里面，我们不使用
-        # 24.04 在 main 里面
-        # 26.04 目前没有
+        # 24.04/26.04 在 main 里面
+        # 26.10 目前没有
         # https://pkgs.org/download/linux-image-vmware
         # https://packages.ubuntu.com/linux-image-vmware
-        if is_virt_contains vmware && [ "$releasever" = 24.04 ] && [ "$(uname -m)" = x86_64 ]; then
+        if is_virt_contains vmware &&
+            is_ubuntu_lts &&
+            [ "$(echo "$releasever" | cut -d. -f1)" -ge 24 ] &&
+            [ "$(uname -m)" = x86_64 ]; then
             echo vmware
         elif is_virt; then
             echo virtual$hwe_suffix
@@ -8820,14 +9004,23 @@ install_redhat_ubuntu() {
     # 重新整理 extra，因为grub会处理掉引号，要重新添加引号
     extra_cmdline=''
     for var in $(grep -o '\bextra_[^ ]*' /proc/cmdline | xargs); do
-        if [[ "$var" = "extra_main_disk=*" ]]; then
+        case "$var" in
+        extra_main_disk=*)
             # 重新记录主硬盘
             refind_main_disk
             extra_cmdline="$extra_cmdline extra_main_disk=$main_disk"
-        else
+            ;;
+        extra_dns=*)
+            # 带空格的 DNS 列表会被 grep 截断，下面用完整解析值重新添加
+            ;;
+        *)
             extra_cmdline="$extra_cmdline $(echo $var | sed -E "s/(extra_[^=]*)=(.*)/\1='\2'/")"
-        fi
+            ;;
+        esac
     done
+    if [ -n "$user_dns" ]; then
+        extra_cmdline="$extra_cmdline extra_dns='$user_dns'"
+    fi
 
     # 安装红帽系时，只有最后一个有安装界面显示
     # https://anaconda-installer.readthedocs.io/en/latest/boot-options.html#console
@@ -8933,15 +9126,33 @@ trans() {
         apk add util-linux
     fi
 
-    # dd qemu 切换成云镜像模式，暂时没用到
-    # shellcheck disable=SC2154
-    if [ "$distro" = "dd" ] && [ "$img_type" = "qemu" ]; then
-        # 移到 reinstall.sh ?
-        distro=any
-        cloud_image=1
-    fi
-
-    if is_use_cloud_image; then
+    if [ "$distro" = "dd" ]; then
+        # shellcheck disable=SC2154
+        case "$img_type" in
+        raw | qemu)
+            case "$img_type" in
+            raw)
+                dd_raw_with_extract
+                ;;
+            qemu)
+                create_part
+                download_qcow
+                dd_qcow
+                ;;
+            esac
+            if false; then
+                # linux 扩容后无法轻易缩小，例如 xfs
+                # windows 扩容在 windows 下完成
+                resize_after_install_cloud_image
+            fi
+            if [ -d /configs/cloud-data ]; then
+                modify_os_on_disk nocloud
+            else
+                modify_os_on_disk windows
+            fi
+            ;;
+        esac
+    elif is_use_cloud_image; then
         case "$img_type" in
         qemu)
             create_part
@@ -8968,24 +9179,6 @@ trans() {
             dd_raw_with_extract
             resize_after_install_cloud_image
             modify_os_on_disk linux
-            ;;
-        esac
-    elif [ "$distro" = "dd" ]; then
-        case "$img_type" in
-        raw)
-            dd_raw_with_extract
-            if false; then
-                # linux 扩容后无法轻易缩小，例如 xfs
-                # windows 扩容在 windows 下完成
-                resize_after_install_cloud_image
-            fi
-            if [ -d /configs/cloud-data ]; then
-                modify_os_on_disk nocloud
-            else
-                modify_os_on_disk windows
-            fi
-            ;;
-        qemu) # dd qemu 不可能到这里，因为上面已处理
             ;;
         esac
     else
@@ -9054,6 +9247,11 @@ rm -f /etc/runlevels/default/local
 
 # 提取变量
 extract_env_from_cmdline
+
+# 用户指定的主机名/DNS/镜像（extra_hostname / extra_dns / extra_cn_mirror）
+# user_dns 单独保存，因为 trans.sh 内部有 for dns in ... 循环会覆盖 dns
+user_dns=$dns
+cn_mirror=${cn_mirror:-mirror.nju.edu.cn}
 
 # 带参数运行部分
 # 重新下载并 exec 运行新脚本
